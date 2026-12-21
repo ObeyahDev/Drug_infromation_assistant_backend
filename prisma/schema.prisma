@@ -1,0 +1,181 @@
+// App-owned data only. Documents, chunks, embeddings and vectors belong to the RAG service
+// and must never be added here (reference guide, section 2).
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "esm"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum AuthProvider {
+  local
+  google
+}
+
+enum UserRole {
+  user
+  admin
+}
+
+enum Language {
+  ar
+  en
+}
+
+enum MessageRole {
+  user
+  assistant
+}
+
+enum MessageStatus {
+  pending
+  completed
+  failed
+}
+
+model User {
+  id                String   @id @default(uuid()) @db.Uuid
+  name              String   @db.VarChar(100)
+  email             String   @unique @db.VarChar(254)
+  emailVerified     Boolean  @default(false) @map("email_verified")
+  passwordHash      String?  @map("password_hash")
+  avatarUrl         String?  @map("avatar_url") @db.VarChar(2048)
+  preferredLanguage Language @default(ar) @map("preferred_language")
+  role              UserRole @default(user)
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  identities    AuthIdentity[]
+  refreshTokens RefreshToken[]
+  chats         Chat[]
+  createdDrugs  Drug[]         @relation("DrugCreatedBy")
+
+  @@map("users")
+}
+
+model AuthIdentity {
+  id             String       @id @default(uuid()) @db.Uuid
+  userId         String       @map("user_id") @db.Uuid
+  provider       AuthProvider
+  providerUserId String       @map("provider_user_id") @db.VarChar(255)
+  createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerUserId])
+  @@index([userId])
+  @@map("auth_identities")
+}
+
+model RefreshToken {
+  id         String    @id @default(uuid()) @db.Uuid
+  userId     String    @map("user_id") @db.Uuid
+  tokenHash  String    @unique @map("token_hash") @db.Char(64)
+  expiresAt  DateTime  @map("expires_at") @db.Timestamptz(3)
+  revokedAt  DateTime? @map("revoked_at") @db.Timestamptz(3)
+  replacedBy String?   @map("replaced_by") @db.Uuid
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("refresh_tokens")
+}
+
+model Chat {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  // null until the first question sets it; the frontend shows a localized "New chat".
+  title     String?  @db.VarChar(200)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  // Last activity (new message), not last edit: renaming must not reorder history.
+  updatedAt DateTime @default(now()) @map("updated_at") @db.Timestamptz(3)
+
+  user     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages Message[]
+
+  @@index([userId, updatedAt(sort: Desc), id(sort: Desc)])
+  @@map("chats")
+}
+
+model Message {
+  id                   String        @id @default(uuid()) @db.Uuid
+  chatId               String        @map("chat_id") @db.Uuid
+  role                 MessageRole
+  content              String        @db.Text
+  language             Language
+  status               MessageStatus
+  // Assistant messages only: RAG reported it could not ground an answer.
+  insufficientEvidence Boolean       @default(false) @map("insufficient_evidence")
+  createdAt            DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  chat    Chat            @relation(fields: [chatId], references: [id], onDelete: Cascade)
+  sources MessageSource[]
+
+  @@index([chatId, createdAt, id])
+  @@map("messages")
+}
+
+// Source snapshot saved with each assistant answer. document_id / chunk_id are
+// external RAG identifiers, never foreign keys.
+model MessageSource {
+  id             String  @id @default(uuid()) @db.Uuid
+  messageId      String  @map("message_id") @db.Uuid
+  position       Int
+  documentId     String  @map("document_id") @db.VarChar(255)
+  chunkId        String  @map("chunk_id") @db.VarChar(255)
+  title          String  @db.VarChar(500)
+  sourceUrl      String? @map("source_url") @db.VarChar(2048)
+  excerpt        String? @db.Text
+  relevanceScore Float?  @map("relevance_score")
+
+  message Message @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@index([messageId])
+  @@map("message_sources")
+}
+
+// Admin-managed supplemental drug catalog stored in PostgreSQL.
+// Not automatically indexed in the Python RAG vector database; matched entries are
+// passed as supplemental text context and returned with explicit source attribution.
+model Drug {
+  id               String   @id @default(uuid()) @db.Uuid
+  nameEn           String   @map("name_en") @db.VarChar(200)
+  nameAr           String   @map("name_ar") @db.VarChar(200)
+  activeIngredient String   @map("active_ingredient") @db.VarChar(300)
+  indications      String[] @default([])
+  // Array of { ageGroup, dosageForm, strength, routeAndDirections }
+  dosages          Json     @default("[]")
+  sideEffects      String[] @default([]) @map("side_effects")
+  interactions     String[] @default([])
+  warnings         String[] @default([])
+  sourceName       String?  @map("source_name") @db.VarChar(255)
+  sourceUrl        String   @map("source_url") @db.VarChar(2048)
+  createdById      String?  @map("created_by_id") @db.Uuid
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  createdBy User? @relation("DrugCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([nameEn])
+  @@index([nameAr])
+  @@index([activeIngredient])
+  @@map("drugs")
+}
+
+// Privacy-safe log of drug queries with insufficient evidence so admins can add missing drugs.
+// Never stores user identity (no userId, name, or email).
+model MissingDrugRequest {
+  id        String   @id @default(uuid()) @db.Uuid
+  query     String   @db.Text
+  language  Language @default(ar)
+  status    String   @default("pending") @db.VarChar(20)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([status, createdAt(sort: Desc)])
+  @@map("missing_drug_requests")
+}
